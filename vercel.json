@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index.js"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/cron/check-cookies",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/cron/cleanup-orders",
+      "schedule": "0 4 * * *"
+    }
+  ]
+}

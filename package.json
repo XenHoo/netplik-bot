@@ -1,0 +1,23 @@
+{
+  "name": "netbot",
+  "version": "1.0.0",
+  "description": "Netflix Telegram BOT",
+  "license": "ISC",
+  "author": "Anicode",
+  "type": "commonjs",
+  "main": "main.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node main.js"
+  },
+  "dependencies": {
+    "body-parser": "^2.2.2",
+    "dotenv": "^16.0.0",
+    "express": "^5.2.1",
+    "express-basic-auth": "^1.2.1",
+    "mysql2": "^3.0.0",
+    "node-telegram-bot-api": "^0.61.0",
+    "pakasir": "^1.0.0",
+    "qrcode": "^1.5.4"
+  }
+}
