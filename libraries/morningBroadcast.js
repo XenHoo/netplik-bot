@@ -118,10 +118,13 @@ async function fetchTmdbDiscover(type, apiKey, options = {}) {
 
   if (monthsBack > 0) {
     const sinceDate = getDateMonthsAgo(monthsBack);
+    const todayDate = new Date().toISOString().slice(0, 10);
     if (type === 'tv') {
       url.searchParams.set('first_air_date.gte', sinceDate);
+      url.searchParams.set('first_air_date.lte', todayDate);
     } else {
       url.searchParams.set('primary_release_date.gte', sinceDate);
+      url.searchParams.set('primary_release_date.lte', todayDate);
     }
   }
 
@@ -164,10 +167,10 @@ async function fetchTmdbDiscover(type, apiKey, options = {}) {
 }
 
 async function fetchQualityNetflixCatalog(apiKey) {
-  // Prioritas 1: Rilis 18 bulan terakhir di Netflix Indonesia dengan rating >= 6.7
+  // Prioritas 1: Sudah rilis 18 bulan terakhir di Netflix Indonesia dengan rating >= 6.8 & >= 100 votes
   let [tvRecent, movieRecent] = await Promise.all([
-    fetchTmdbDiscover('tv', apiKey, { page: 1, minRating: 6.7, minVotes: 35, monthsBack: 18 }),
-    fetchTmdbDiscover('movie', apiKey, { page: 1, minRating: 6.7, minVotes: 40, monthsBack: 18 })
+    fetchTmdbDiscover('tv', apiKey, { page: 1, minRating: 6.8, minVotes: 100, monthsBack: 18 }),
+    fetchTmdbDiscover('movie', apiKey, { page: 1, minRating: 6.8, minVotes: 100, monthsBack: 18 })
   ]);
 
   let combined = [...movieRecent, ...tvRecent];
@@ -175,8 +178,8 @@ async function fetchQualityNetflixCatalog(apiKey) {
   // Prioritas 2: Jika masih sedikit (< 8 judul), tambahkan katalog populer Netflix rating tinggi (>= 7.0) tanpa batas tanggal
   if (combined.length < 8) {
     const [tvTop, movieTop] = await Promise.all([
-      fetchTmdbDiscover('tv', apiKey, { page: 1, minRating: 7.0, minVotes: 120, monthsBack: 0 }),
-      fetchTmdbDiscover('movie', apiKey, { page: 1, minRating: 7.0, minVotes: 120, monthsBack: 0 })
+      fetchTmdbDiscover('tv', apiKey, { page: 1, minRating: 7.0, minVotes: 150, monthsBack: 0 }),
+      fetchTmdbDiscover('movie', apiKey, { page: 1, minRating: 7.0, minVotes: 150, monthsBack: 0 })
     ]);
     const seen = new Set(combined.map(x => x.tmdb_key));
     for (const item of [...movieTop, ...tvTop]) {
@@ -187,21 +190,34 @@ async function fetchQualityNetflixCatalog(apiKey) {
     }
   }
 
-  // Isi sinopsis bahasa Inggris untuk judul yang belum punya sinopsis Bahasa Indonesia di TMDB
-  const missingOverview = combined.some(x => !x.overview);
-  if (missingOverview) {
+  // Isi judul Latin & sinopsis bahasa Inggris jika di id-ID judul masih non-Latin (Kanji/Hangul/dll) atau sinopsis kosong
+  const needEnFallback = combined.some(x => !x.overview || !/[a-zA-Z0-9]/.test(x.title));
+  if (needEnFallback) {
     try {
       const [tvEn, movieEn] = await Promise.all([
-        fetchTmdbDiscover('tv', apiKey, { page: 1, language: 'en-US', minRating: 6.7, minVotes: 35, monthsBack: 18 }),
-        fetchTmdbDiscover('movie', apiKey, { page: 1, language: 'en-US', minRating: 6.7, minVotes: 40, monthsBack: 18 })
+        fetchTmdbDiscover('tv', apiKey, { page: 1, language: 'en-US', minRating: 6.8, minVotes: 100, monthsBack: 18 }),
+        fetchTmdbDiscover('movie', apiKey, { page: 1, language: 'en-US', minRating: 6.8, minVotes: 100, monthsBack: 18 })
       ]);
-      const enMap = new Map([...tvEn, ...movieEn].map(x => [x.tmdb_key, x.overview]));
-      combined = combined.map(item => ({
-        ...item,
-        overview: item.overview || enMap.get(item.tmdb_key) || ''
-      }));
+      const enMap = new Map([...tvEn, ...movieEn].map(x => [x.tmdb_key, x]));
+      combined = combined.map(item => {
+        const enItem = enMap.get(item.tmdb_key);
+        const hasLatin = /[a-zA-Z0-9]/.test(item.title || '');
+        const cleanTitle = hasLatin ? item.title : (enItem && enItem.title ? enItem.title : item.title);
+        const cleanOverview = (item.overview || (enItem && enItem.overview) || '').replace(/\s+/g, ' ').trim();
+        return {
+          ...item,
+          title: cleanTitle,
+          overview: cleanOverview
+        };
+      });
     } catch (e) {}
   }
+
+  // Rapikan whitespace sinopsis
+  combined = combined.map(item => ({
+    ...item,
+    overview: (item.overview || '').replace(/\s+/g, ' ').trim()
+  }));
 
   // Urutkan berdasarkan kombinasi kualitas rating + popularitas + kebaruan
   return combined.sort((a, b) => {
@@ -281,15 +297,44 @@ async function pickNewTrendingTitles(pool) {
   }
 }
 
-function buildDirectTmdbRecommendationMessage(titles = []) {
+function getWibTimeGreeting() {
   const wib = getWibDateInfo();
-  let msg = `🎬 <b>Rekomendasi Tontonan Netflix Terbaru (${wib.tanggal})</b>\n\n`;
+  const h = Number(new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    hour12: false,
+    timeZone: 'Asia/Jakarta'
+  }).format(new Date())) % 24;
+
+  let period = 'malam';
+  let emoji = '🌙';
+  if (h >= 4 && h < 11) {
+    period = 'pagi';
+    emoji = '☕';
+  } else if (h >= 11 && h < 15) {
+    period = 'siang';
+    emoji = '☀️';
+  } else if (h >= 15 && h < 18) {
+    period = 'sore';
+    emoji = '🌤️';
+  }
+  return { period, emoji, wib };
+}
+
+function buildDirectTmdbRecommendationMessage(titles = [], includeGreeting = false) {
+  const { period, emoji, wib } = getWibTimeGreeting();
+  let msg = '';
+  if (includeGreeting) {
+    msg += `${emoji} Selamat ${period} di hari ${wib.hari} (${wib.tanggal}). Untuk menemani waktu santai Anda, berikut rekomendasi tontonan Netflix terbaru dengan rating terbaik:\n\n`;
+  } else {
+    msg += `🎬 <b>Rekomendasi Tontonan Netflix Terbaru (${wib.tanggal})</b>\n\n`;
+  }
   titles.forEach((t, i) => {
     const typeLabel = t.media_type === 'tv' ? 'Serial' : 'Film';
     const yearTag = t.year ? ` (${t.year})` : '';
     const ratingTag = t.rating ? `⭐ ${t.rating}/10` : '';
-    const sinopsis = t.overview
-      ? (t.overview.length > 160 ? `${t.overview.slice(0, 157)}...` : t.overview)
+    const cleanOverview = (t.overview || '').replace(/\s+/g, ' ').trim();
+    const sinopsis = cleanOverview
+      ? (cleanOverview.length > 160 ? `${cleanOverview.slice(0, 157)}...` : cleanOverview)
       : 'Tayangan pilihan populer dengan ulasan tinggi di Netflix Indonesia.';
     msg += `${i + 1}. <b>${escapeHtmlBasic(t.title)}</b>${yearTag}\n`;
     msg += `   <i>${typeLabel} • ${escapeHtmlBasic(t.genres)}${ratingTag ? ` • ${ratingTag}` : ''}</i>\n`;
@@ -310,13 +355,13 @@ async function generateMorningMessage({ mode, titles, recentMessages }) {
   const apiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
   if (!apiKey) {
     if (mode === 'trending_new' && titles.length > 0) {
-      return buildDirectTmdbRecommendationMessage(titles);
+      return buildDirectTmdbRecommendationMessage(titles, true);
     }
     const idx = Math.floor(Math.random() * STATIC_FALLBACK_TEMPLATES.length);
     return STATIC_FALLBACK_TEMPLATES[idx];
   }
 
-  const wib = getWibDateInfo();
+  const { period, wib } = getWibTimeGreeting();
   const historyBlock = recentMessages.length > 0
     ? recentMessages.map((m, i) => `${i + 1}. "${m}"`).join('\n')
     : '(Belum ada riwayat sebelumnya)';
@@ -331,12 +376,12 @@ async function generateMorningMessage({ mode, titles, recentMessages }) {
     }).join('\n');
 
     modeInstruction = `MODE AKTIF: trending_new
-Tugas: Rangkai sapaan pagi singkat (maksimal 3 kalimat) yang merekomendasikan tayangan terbaru & rating bagus di Netflix berikut ini (sebutkan ratingnya secara natural jika menarik):
+Tugas: Rangkai sapaan ${period} singkat (maksimal 3 kalimat) yang merekomendasikan tayangan terbaru & rating bagus di Netflix berikut ini (sebutkan ratingnya secara natural jika menarik):
 ${titlesText}
-Hubungkan dengan momen istirahat atau waktu santai pembaca sesuai hari ini (${wib.full}, WIB), lalu arahkan secara halus untuk mengecek ketersediaan paket atau melakukan order di akhir kalimat.`;
+Hubungkan dengan momen istirahat atau waktu santai pembaca sesuai waktu sekarang (${period}, ${wib.full}, WIB), lalu arahkan secara halus untuk mengecek ketersediaan paket atau melakukan order di akhir kalimat.`;
   } else {
     modeInstruction = `MODE AKTIF: soft_selling_general
-Tugas: Rangkai sapaan pagi singkat (maksimal 3 kalimat) yang merayu pembaca secara halus untuk menikmati waktu istirahat atau santai dengan tontonan berkualitas tanpa gangguan iklan. Sesuaikan nuansa dengan hari ini (${wib.full}, WIB), dan ajak mengecek opsi paket di menu bawah secara elegan tanpa menyebut judul film atau serial tertentu.`;
+Tugas: Rangkai sapaan ${period} singkat (maksimal 3 kalimat) yang merayu pembaca secara halus untuk menikmati waktu istirahat atau santai dengan tontonan berkualitas tanpa gangguan iklan. Sesuaikan nuansa dengan waktu sekarang (${period}, ${wib.full}, WIB), dan ajak mengecek opsi paket di menu bawah secara elegan tanpa menyebut judul film atau serial tertentu.`;
   }
 
   const prompt = `Anda adalah asisten komunikasi profesional untuk layanan akses menonton Netflix.
@@ -358,6 +403,7 @@ Keluarkan HANYA teks pesan akhirnya saja tanpa kata pengantar atau tanda kutip.`
   const modelsToTry = [
     process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     'gemini-flash-latest',
+    'gemini-2.5-flash-lite',
     'gemini-2.0-flash'
   ];
 
@@ -399,7 +445,7 @@ Keluarkan HANYA teks pesan akhirnya saja tanpa kata pengantar atau tanda kutip.`
 
   console.error('[MorningBroadcast] Semua model Gemini gagal, menggunakan fallback.');
   if (mode === 'trending_new' && titles.length > 0) {
-    return buildDirectTmdbRecommendationMessage(titles);
+    return buildDirectTmdbRecommendationMessage(titles, true);
   }
   const idx = Math.floor(Math.random() * STATIC_FALLBACK_TEMPLATES.length);
   return STATIC_FALLBACK_TEMPLATES[idx];
