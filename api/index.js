@@ -1,6 +1,3 @@
-const { app, initDatabase } = require('../main');
+const { app } = require('../main');
 
-module.exports = async (req, res) => {
-  await initDatabase();
-  return app(req, res);
-};
+module.exports = (req, res) => app(req, res);

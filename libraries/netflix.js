@@ -16,6 +16,12 @@ module.exports = async function NetflixCheckerFromCookies(cookies = '') {
   if (data?.status === 'error') throw new Error('Cookie netflix tidak valid')
 
   const accountInfo = data?.account_info || null
+  const onPaymentHold = String(accountInfo?.on_payment_hold || '').trim().toLowerCase()
+  const hasService = String(accountInfo?.has_service || '').trim().toLowerCase()
+  if (onPaymentHold === 'yes' || onPaymentHold === 'true' || hasService === 'no' || hasService === 'false') {
+    throw new Error('Cookie netflix tidak valid')
+  }
+
   const rawUrl = data?.token || data?.direct_login_url || data?.token_result?.direct_login_url || null
 
   const loginUrl = {

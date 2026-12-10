@@ -1,5 +1,11 @@
 {
   "version": 2,
+  "regions": ["sin1"],
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
     {
       "source": "/(.*)",
@@ -8,12 +14,12 @@
   ],
   "crons": [
     {
-      "path": "/cron/check-cookies",
-      "schedule": "0 3 * * *"
+      "path": "/api/cron/morning-broadcast",
+      "schedule": "30 1 * * *"
     },
     {
       "path": "/cron/cleanup-orders",
-      "schedule": "0 4 * * *"
+      "schedule": "0 3 * * *"
     }
   ]
 }

@@ -12,6 +12,14 @@ process.on('uncaughtException', (error) => {
 const TelegramBot = require('node-telegram-bot-api');
 const mysql = require('mysql2/promise');
 const NetflixCheckerFromCookies = require('./libraries/netflix');
+const {
+  runMorningBroadcast,
+  getRecommendedNetflixTitles,
+  buildDirectTmdbRecommendationMessage,
+  getFilmBroadcastConfig,
+  saveFilmBroadcastConfig,
+  parseFilmHoursInput
+} = require('./libraries/morningBroadcast');
 // Payment Gateway Configuration (Default: KlikQRIS MY PG)
 let paymentGateway;
 try {
@@ -36,7 +44,7 @@ function escapeMarkdown(text) {
 
 // Cooldown untuk mencegah spam (Rate Limiting)
 const userCooldowns = new Map();
-function checkCooldown(chatId, limitMs = 1500) {
+function checkCooldown(chatId, limitMs = 400) {
   const now = Date.now();
   if (userCooldowns.has(chatId)) {
     const lastTime = userCooldowns.get(chatId);
@@ -150,12 +158,38 @@ async function initDatabase() {
         )
       `);
 
+      await connection.execute(`
+        CREATE TABLE IF NOT EXISTS aired_trending_titles (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          tmdb_key VARCHAR(64) UNIQUE NOT NULL,
+          title VARCHAR(255) NOT NULL,
+          media_type VARCHAR(20) NOT NULL,
+          aired_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      await connection.execute(`
+        CREATE TABLE IF NOT EXISTS broadcast_logs (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          message_text TEXT NOT NULL,
+          mode VARCHAR(50) NOT NULL,
+          featured_titles TEXT DEFAULT NULL,
+          sent_count INT NOT NULL DEFAULT 0,
+          failed_count INT NOT NULL DEFAULT 0,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
       try {
         await connection.execute('ALTER TABLE users ADD COLUMN user_name VARCHAR(255)');
       } catch (e) {}
 
       try {
         await connection.execute('ALTER TABLE users ADD COLUMN balance INT NOT NULL DEFAULT 0');
+      } catch (e) {}
+
+      try {
+        await connection.execute('ALTER TABLE users ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1');
       } catch (e) {}
 
       try {
@@ -172,6 +206,10 @@ async function initDatabase() {
 
       try {
         await connection.execute('ALTER TABLE orders ADD COLUMN qris_message_id BIGINT DEFAULT NULL');
+      } catch (e) {}
+
+      try {
+        await connection.execute('ALTER TABLE orders ADD COLUMN qty INT NOT NULL DEFAULT 1');
       } catch (e) {}
 
       const [priceRows] = await connection.execute('SELECT id FROM settings WHERE name = "price"');
@@ -233,12 +271,17 @@ async function deleteAdminState(chatId) {
 }
 
 async function sendAdminPanel(chatId, editMsgId = null) {
-  const [userCount] = await pool.execute('SELECT COUNT(*) as c FROM users');
-  const [stockCount] = await pool.execute('SELECT COUNT(*) as c FROM stocks WHERE status = "available"');
-  const [totalBal] = await pool.execute('SELECT SUM(balance) as t FROM users');
+  const [[userCount], [stockCount], [totalBal], [priceRows]] = await Promise.all([
+    pool.execute('SELECT COUNT(*) as c FROM users'),
+    pool.execute('SELECT COUNT(*) as c FROM stocks WHERE status = "available"'),
+    pool.execute('SELECT SUM(balance) as t FROM users'),
+    pool.execute('SELECT value FROM settings WHERE name = "price"')
+  ]);
+  const currentPrice = Number(priceRows[0]?.value) || 30000;
   const text = `🛠️ *Panel Admin*\n\n` +
     `👥 Total User: *${userCount[0].c}*\n` +
     `📦 Stok Tersedia: *${stockCount[0].c}*\n` +
+    `💵 Harga Netflix: *Rp ${currentPrice.toLocaleString('id-ID')}*\n` +
     `💰 Total Saldo User: *Rp ${(totalBal[0].t || 0).toLocaleString('id-ID')}*\n\n` +
     `Pilih aksi di bawah:`;
   const opts = {
@@ -247,7 +290,8 @@ async function sendAdminPanel(chatId, editMsgId = null) {
       inline_keyboard: [
         [{ text: '➕ Tambah Saldo', callback_data: 'admin_saldo_tambah' }, { text: '➖ Kurangi Saldo', callback_data: 'admin_saldo_kurangi' }],
         [{ text: '🟰 Set Saldo', callback_data: 'admin_saldo_set' }, { text: '🔍 Cek User', callback_data: 'admin_cek_user' }],
-        [{ text: '📋 Daftar User', callback_data: 'admin_list_users' }],
+        [{ text: '📋 Daftar User', callback_data: 'admin_list_users' }, { text: '💵 Ubah Harga', callback_data: 'admin_ubah_harga' }],
+        [{ text: '📢 Broadcast', callback_data: 'admin_broadcast' }, { text: '🎬 Broadcast Film', callback_data: 'admin_film_bc_menu' }],
       ]
     }
   };
@@ -257,11 +301,162 @@ async function sendAdminPanel(chatId, editMsgId = null) {
   return await bot.sendMessage(chatId, text, opts);
 }
 
-async function processSuccessfulPayment(orderId, chatId, realOrderId, price, buyerName, paymentMethod = 'qris') {
-  let validCookie = null;
-  let validStockId = null;
+async function sendFilmBroadcastMenu(chatId, editMsgId = null) {
+  const cfg = await getFilmBroadcastConfig(pool);
+  const statusBadge = cfg.enabled ? '🟢 AKTIF' : '🔴 NONAKTIF';
+  const hoursStr = cfg.hours.map(h => `${String(h).padStart(2, '0')}:00 WIB`).join(', ');
+  const countPerDay = cfg.hours.length;
+  const domainHint = (process.env.CALLBACK_URL || 'https://netbot-tawny.vercel.app/api/payment-callback').replace(/\/api\/payment-callback.*/, '');
+  const cronUrl = `${domainHint}/api/cron/morning-broadcast?secret=${process.env.CRON_SECRET || 'CRON_SECRET_ANDA'}`;
 
-  while (true) {
+  const text =
+    `🎬 <b>PENGATURAN AUTO BROADCAST FILM NETFLIX</b>\n\n` +
+    `• <b>Status:</b> ${statusBadge}\n` +
+    `• <b>Frekuensi:</b> <b>${countPerDay}x sehari</b>\n` +
+    `• <b>Jam Aktif (WIB):</b> <code>${hoursStr}</code>\n\n` +
+    `💡 <i>Catatan Vercel Hobby (Gratis): cron bawaan Vercel hanya jalan 1x sehari (08:30 WIB). Jika Anda set 2x–4x sehari, pasang cron tiap jam (<code>30 * * * *</code>) di cPanel/cron-job.org ke:</i>\n<code>${cronUrl}</code>`;
+
+  const toggleLabel = cfg.enabled ? '🔴 Nonaktifkan Auto Broadcast' : '🟢 Aktifkan Auto Broadcast';
+  const opts = {
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: toggleLabel, callback_data: 'admin_film_bc_toggle' }],
+        [
+          { text: `${countPerDay === 1 ? '✅ ' : ''}1x (08:00)`, callback_data: 'admin_film_bc_preset_1' },
+          { text: `${countPerDay === 2 ? '✅ ' : ''}2x (08, 19)`, callback_data: 'admin_film_bc_preset_2' }
+        ],
+        [
+          { text: `${countPerDay === 3 ? '✅ ' : ''}3x (08, 13, 20)`, callback_data: 'admin_film_bc_preset_3' },
+          { text: `${countPerDay === 4 ? '✅ ' : ''}4x (08, 12, 17, 21)`, callback_data: 'admin_film_bc_preset_4' }
+        ],
+        [{ text: '✏️ Atur Jam Manual (WIB)', callback_data: 'admin_film_bc_custom_hours' }],
+        [
+          { text: '🎬 Tes Preview (Ke Admin)', callback_data: 'admin_test_morning_bc' },
+          { text: '🚀 Kirim Sekarang', callback_data: 'admin_film_bc_send_now' }
+        ],
+        [{ text: '🔙 Kembali ke Panel Admin', callback_data: 'admin_panel_back' }]
+      ]
+    }
+  };
+
+  if (editMsgId) {
+    return await bot.editMessageText(text, { chat_id: chatId, message_id: editMsgId, ...opts }).catch(() => bot.sendMessage(chatId, text, opts));
+  }
+  return await bot.sendMessage(chatId, text, opts);
+}
+
+async function executeManualBroadcast(message) {
+  const startTime = Date.now();
+  const [users] = await pool.execute('SELECT chat_id FROM users WHERE is_active = 1');
+  let sentCount = 0;
+  const batchSize = 20;
+  const batchDelayMs = users.length > 400 ? 650 : 800;
+
+  for (let i = 0; i < users.length; i += batchSize) {
+    if (Date.now() - startTime > 52000) break;
+    const batch = users.slice(i, i + batchSize);
+    const results = await Promise.allSettled(
+      batch.map(u => bot.sendMessage(u.chat_id, message, { parse_mode: 'Markdown' }))
+    );
+
+    const blockedIds = [];
+    results.forEach((res, idx) => {
+      if (res.status === 'fulfilled') {
+        sentCount++;
+      } else {
+        const desc = (res.reason?.response?.body?.description || res.reason?.message || '').toLowerCase();
+        const code = res.reason?.response?.statusCode || res.reason?.code;
+        if (code === 403 || desc.includes('forbidden') || desc.includes('blocked') || desc.includes('chat not found') || desc.includes('deactivated')) {
+          blockedIds.push(batch[idx].chat_id);
+        }
+      }
+    });
+
+    if (blockedIds.length > 0) {
+      const placeholders = blockedIds.map(() => '?').join(',');
+      await pool.execute(`UPDATE users SET is_active = 0 WHERE chat_id IN (${placeholders})`, blockedIds).catch(() => {});
+    }
+
+    if (i + batchSize < users.length) {
+      await new Promise(resolve => setTimeout(resolve, batchDelayMs));
+    }
+  }
+
+  return { sentCount, totalUsers: users.length };
+}
+
+async function buildOrderConfirmation(chatId, requestedQty = 1) {
+  const [[stocks], [settings], [uRows]] = await Promise.all([
+    pool.execute('SELECT COUNT(*) as count FROM stocks WHERE status = "available"'),
+    pool.execute('SELECT value FROM settings WHERE name = "price"'),
+    pool.execute('SELECT balance FROM users WHERE chat_id = ?', [chatId])
+  ]);
+  const stockCount = Number(stocks[0]?.count || 0);
+  if (stockCount === 0) {
+    return { outOfStock: true };
+  }
+
+  const maxQty = Math.min(stockCount, 10);
+  const qty = Math.max(1, Math.min(Number(requestedQty) || 1, maxQty));
+
+  const unitPrice = Number(settings[0]?.value) || 30000;
+  const totalPrice = unitPrice * qty;
+
+  const currentBalance = Number(uRows[0]?.balance || 0);
+
+  const qtyRow = [
+    { text: qty > 1 ? '➖' : '·', callback_data: qty > 1 ? `order_qty_${qty - 1}` : 'noop' },
+    { text: `📦 ${qty} Akun`, callback_data: 'noop' },
+    { text: qty < maxQty ? '➕' : '·', callback_data: qty < maxQty ? `order_qty_${qty + 1}` : 'noop' }
+  ];
+
+  const inlineButtons = [qtyRow];
+  if (currentBalance >= totalPrice) {
+    inlineButtons.push([{ text: `💳 Bayar Pakai Saldo (Rp ${totalPrice.toLocaleString('id-ID')})`, callback_data: `pay_balance_${totalPrice}_${qty}` }]);
+  }
+  inlineButtons.push([{ text: `📱 Bayar Pakai QRIS (Rp ${totalPrice.toLocaleString('id-ID')})`, callback_data: `confirm_order_${totalPrice}_${qty}` }]);
+  inlineButtons.push([{ text: `❌ Batal`, callback_data: `cancel_order` }]);
+
+  let balanceText = `💰 *Saldo Anda:* \`Rp ${currentBalance.toLocaleString('id-ID')}\`\n`;
+  if (currentBalance >= totalPrice) {
+    balanceText += `✅ *Saldo mencukupi!* Anda dapat membayar langsung dengan saldo tanpa perlu transfer.\n`;
+  } else {
+    balanceText += `ℹ️ _Saldo tidak cukup untuk bayar langsung. Anda dapat membayar via QRIS atau isi saldo lewat admin._\n`;
+  }
+
+  const text =
+    `📦 *Konfirmasi Pesanan Netflix*\n\n` +
+    `🔢 *Jumlah:* \`${qty} akun\` _(Stok tersedia: ${stockCount}, maks ${maxQty}/order)_\n` +
+    `💵 *Harga Satuan:* \`Rp ${unitPrice.toLocaleString('id-ID')}\`\n` +
+    `🧾 *Total Bayar:* \`Rp ${totalPrice.toLocaleString('id-ID')}\`\n` +
+    `${balanceText}━━━━━━━━━━━━━━━\nAtur jumlah dengan ➖ / ➕ lalu pilih metode pembayaran:`;
+
+  return {
+    outOfStock: false,
+    text,
+    opts: {
+      reply_markup: { inline_keyboard: inlineButtons },
+      parse_mode: 'Markdown'
+    }
+  };
+}
+
+async function processSuccessfulPayment(orderId, chatId, realOrderId, totalPrice, buyerName, paymentMethod = 'qris', qty = 1) {
+  // Kunci order secara atomik agar callback & tombol Cek Pembayaran tidak memproses ganda
+  const [claimRes] = await pool.execute(
+    'UPDATE orders SET status = "success" WHERE id = ? AND status = "pending"',
+    [orderId]
+  );
+  if (!claimRes || claimRes.affectedRows === 0) {
+    return false;
+  }
+
+  const targetQty = Math.max(1, Number(qty) || 1);
+  const unitPrice = Math.round(totalPrice / targetQty);
+  const deliveredOrders = [];
+
+  while (deliveredOrders.length < targetQty) {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
@@ -291,20 +486,29 @@ async function processSuccessfulPayment(orderId, chatId, realOrderId, price, buy
           connection.release();
           continue; // Lanjut cari stok berikutnya yang aktif
         } else {
-          // Jika error jaringan checker, tetap gunakan
           console.warn(`[Auto-Garansi Pembelian] Warning checker (ID: ${candidateId}):`, checkErr.message);
           isAlive = true;
         }
       }
 
       if (isAlive) {
-        validStockId = candidateId;
-        validCookie = candidateCookie;
-        await connection.execute('UPDATE orders SET status = "success", cookie = ? WHERE id = ?', [validCookie, orderId]);
-        await connection.execute('UPDATE stocks SET status = "sold" WHERE id = ?', [validStockId]);
+        let itemOrderId = orderId;
+        if (deliveredOrders.length === 0) {
+          await connection.execute(
+            'UPDATE orders SET status = "success", cookie = ?, price = ?, qty = 1 WHERE id = ?',
+            [candidateCookie, unitPrice, orderId]
+          );
+        } else {
+          const [ins] = await connection.execute(
+            'INSERT INTO orders (chat_id, user_name, status, price, cookie, payment_method, qty) VALUES (?, ?, "success", ?, ?, ?, 1)',
+            [chatId, buyerName, unitPrice, candidateCookie, paymentMethod]
+          );
+          itemOrderId = ins.insertId;
+        }
+        await connection.execute('UPDATE stocks SET status = "sold" WHERE id = ?', [candidateId]);
         await connection.commit();
         connection.release();
-        break;
+        deliveredOrders.push({ orderId: itemOrderId, cookie: candidateCookie });
       }
     } catch (dbErr) {
       console.error('Database Error in processSuccessfulPayment:', dbErr);
@@ -314,31 +518,71 @@ async function processSuccessfulPayment(orderId, chatId, realOrderId, price, buy
     }
   }
 
-  if (validCookie) {
-    const opts = {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '🔑 Login Browser', callback_data: `login_browser_new_${orderId}` },
-            { text: '📺 Login TV', callback_data: `login_tv_new_${orderId}` }
-          ],
-          [
-            { text: '🍪 Ambil Cookie', callback_data: `get_cookie_${orderId}` }
-          ]
-        ]
-      }
-    };
-    await bot.sendMessage(chatId, `🎉 *Pembayaran Berhasil!* ✅\n\nTerima kasih telah berlangganan. Akun Anda telah diverifikasi aktif dan siap digunakan.\n\n👇 *Akses akun Anda di sini:*`, {
-      ...opts,
-      parse_mode: 'Markdown'
-    });
+  if (deliveredOrders.length > 0) {
+    const missingQty = targetQty - deliveredOrders.length;
+    let refundNote = '';
+    if (missingQty > 0) {
+      const refundAmount = missingQty * unitPrice;
+      await pool.execute('UPDATE users SET balance = balance + ? WHERE chat_id = ?', [refundAmount, chatId]).catch(() => {});
+      refundNote = `\n\n⚠️ *Catatan:* Stok aktif tersisa hanya *${deliveredOrders.length}* dari *${targetQty}* akun. Selisih sebesar *Rp ${refundAmount.toLocaleString('id-ID')}* telah otomatis dikembalikan ke *Saldo Akun* Anda.`;
+    }
 
-    // Kirim notifikasi ke Admin
+    if (deliveredOrders.length === 1) {
+      const item = deliveredOrders[0];
+      const opts = {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '🔑 Login Browser', callback_data: `login_browser_new_${item.orderId}` },
+              { text: '📺 Login TV', callback_data: `login_tv_new_${item.orderId}` }
+            ],
+            [
+              { text: '🍪 Ambil Cookie', callback_data: `get_cookie_${item.orderId}` }
+            ]
+          ]
+        }
+      };
+      await bot.sendMessage(
+        chatId,
+        `🎉 *Pembayaran Berhasil!* ✅\n\nTerima kasih telah berlangganan. Akun Anda telah diverifikasi aktif dan siap digunakan.${refundNote}\n\n👇 *Akses akun Anda di sini:*`,
+        { ...opts, parse_mode: 'Markdown' }
+      );
+    } else {
+      await bot.sendMessage(
+        chatId,
+        `🎉 *Pembayaran Berhasil!* ✅\n\nTerima kasih telah berlangganan *${deliveredOrders.length} akun Netflix*. Semua akun telah diverifikasi aktif dan siap digunakan.${refundNote}\n\n👇 *Berikut tombol akses untuk masing-masing akun:*`,
+        { parse_mode: 'Markdown' }
+      );
+      for (let i = 0; i < deliveredOrders.length; i++) {
+        const item = deliveredOrders[i];
+        const itemCode = String(item.orderId).padStart(5, '0');
+        await bot.sendMessage(
+          chatId,
+          `🎬 *Akun #${i + 1}* _(Order #${itemCode})_`,
+          {
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🔑 Login Browser', callback_data: `login_browser_new_${item.orderId}` },
+                  { text: '📺 Login TV', callback_data: `login_tv_new_${item.orderId}` }
+                ],
+                [
+                  { text: '🍪 Ambil Cookie', callback_data: `get_cookie_${item.orderId}` }
+                ]
+              ]
+            }
+          }
+        );
+      }
+    }
+
     if (adminChatId) {
       const adminMsg = `🔔 *PESANAN BARU BERHASIL!*\n\n` +
         `🆔 *Order ID:* \`#${realOrderId}\`\n` +
         `👤 *Pembeli:* ${escapeMarkdown(buyerName)} (\`${chatId}\`)\n` +
-        `💵 *Total:* \`Rp ${price}\`\n` +
+        `🔢 *Qty:* \`${deliveredOrders.length}/${targetQty} akun\`\n` +
+        `💵 *Total:* \`Rp ${(deliveredOrders.length * unitPrice).toLocaleString('id-ID')}\`\n` +
         `💳 *Metode:* \`${paymentMethod === 'balance' ? 'Saldo Akun' : 'QRIS'}\`\n` +
         `📦 *Status:* Sukses (Akun Terverifikasi Aktif)`;
       await bot.sendMessage(adminChatId, adminMsg, { parse_mode: 'Markdown' }).catch(err => console.error('Gagal kirim notif admin:', err));
@@ -347,14 +591,14 @@ async function processSuccessfulPayment(orderId, chatId, realOrderId, price, buy
   } else {
     await pool.execute('UPDATE orders SET status = "failed" WHERE id = ?', [orderId]);
     if (paymentMethod === 'balance') {
-      await pool.execute('UPDATE users SET balance = balance + ? WHERE chat_id = ?', [price, chatId]);
-      await bot.sendMessage(chatId, `❌ *Stok Habis!*\n\nMaaf, semua stok akun saat ini sedang kosong atau tidak tersedia.\n💰 Saldo Anda sebesar *Rp ${price.toLocaleString('id-ID')}* telah dikembalikan secara otomatis ke akun Anda.`, { parse_mode: 'Markdown' });
+      await pool.execute('UPDATE users SET balance = balance + ? WHERE chat_id = ?', [totalPrice, chatId]);
+      await bot.sendMessage(chatId, `❌ *Stok Habis!*\n\nMaaf, semua stok akun saat ini sedang kosong atau tidak tersedia.\n💰 Saldo Anda sebesar *Rp ${totalPrice.toLocaleString('id-ID')}* telah dikembalikan secara otomatis ke akun Anda.`, { parse_mode: 'Markdown' });
     } else {
       await bot.sendMessage(chatId, '❌ *Stok Habis!*\n\nMaaf, semua stok akun saat ini sedang kosong atau tidak tersedia. Silakan hubungi admin untuk pengembalian dana atau pengisian stok baru.', { parse_mode: 'Markdown' });
     }
     
     if (adminChatId) {
-      await bot.sendMessage(adminChatId, `⚠️ *PERINGATAN STOK HABIS!*\n\nPesanan #${realOrderId} oleh ${escapeMarkdown(buyerName)} (${paymentMethod === 'balance' ? 'Saldo Akun' : 'QRIS'}) gagal karena semua stok cookie kosong/mati.`, { parse_mode: 'Markdown' }).catch(() => {});
+      await bot.sendMessage(adminChatId, `⚠️ *PERINGATAN STOK HABIS!*\n\nPesanan #${realOrderId} (${targetQty} akun) oleh ${escapeMarkdown(buyerName)} (${paymentMethod === 'balance' ? 'Saldo Akun' : 'QRIS'}) gagal karena semua stok cookie kosong/mati.`, { parse_mode: 'Markdown' }).catch(() => {});
     }
     return false;
   }
@@ -365,9 +609,9 @@ const mainMenu = {
   reply_markup: {
     inline_keyboard: [
       [{ text: '🛒 Order Netflix', callback_data: 'menu_order' }, { text: '📦 Cek Stok', callback_data: 'menu_check_stock' }],
-      [{ text: '💰 Saldo Saya', callback_data: 'menu_balance' }, { text: ' Riwayat Order', callback_data: 'menu_history' }],
+      [{ text: '💰 Saldo Saya', callback_data: 'menu_balance' }, { text: '📜 Riwayat Order', callback_data: 'menu_history' }],
       [{ text: '🔑 Login Browser', callback_data: 'menu_login_browser' }, { text: '📺 Login TV', callback_data: 'menu_login_tv' }],
-      [{ text: '❓ Bantuan', callback_data: 'menu_help' }]
+      [{ text: '🎬 Rekomendasi Film', callback_data: 'menu_recommendations' }, { text: '❓ Bantuan', callback_data: 'menu_help' }]
     ]
   }
 };
@@ -515,6 +759,73 @@ async function handleMessage(msg) {
       }
       return;
     }
+
+    if (state.step === 'waiting_broadcast_msg') {
+      await setAdminState(chatId, { step: 'confirm_broadcast', message: text });
+      return await bot.sendMessage(
+        chatId,
+        `📢 *Konfirmasi Broadcast*\n\nPratinjau pesan:\n\n${text}\n\n_Kirim pesan ini ke semua user aktif?_`,
+        {
+          parse_mode: 'Markdown',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '✅ Kirim Sekarang', callback_data: 'admin_broadcast_confirm' },
+                { text: '❌ Batal', callback_data: 'admin_panel_back' }
+              ]
+            ]
+          }
+        }
+      ).catch(async () => {
+        return await bot.sendMessage(
+          chatId,
+          `📢 Konfirmasi Broadcast\n\nPratinjau pesan:\n\n${text}\n\nKirim pesan ini ke semua user aktif?`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '✅ Kirim Sekarang', callback_data: 'admin_broadcast_confirm' },
+                  { text: '❌ Batal', callback_data: 'admin_panel_back' }
+                ]
+              ]
+            }
+          }
+        );
+      });
+    }
+
+    if (state.step === 'waiting_new_price') {
+      const newPrice = parseInt(text.replace(/[^0-9]/g, ''), 10);
+      if (isNaN(newPrice) || newPrice <= 0) {
+        return await bot.sendMessage(chatId, '❌ Harga tidak valid. Masukkan angka positif saja (contoh: `3500`).\n\nKetik /admin untuk batal.', { parse_mode: 'Markdown' });
+      }
+      await deleteAdminState(chatId);
+      try {
+        await pool.execute('UPDATE settings SET value = ? WHERE name = "price"', [String(newPrice)]);
+        return await bot.sendMessage(
+          chatId,
+          `✅ *Harga Berhasil Diperbarui!*\n\n💵 *Harga Baru:* \`Rp ${newPrice.toLocaleString('id-ID')}\` / akun`,
+          {
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard: [[{ text: '🔙 Kembali ke Panel Admin', callback_data: 'admin_panel_back' }]] }
+          }
+        );
+      } catch (e) {
+        return await bot.sendMessage(chatId, `❌ Gagal memperbarui harga: ${e.message}`);
+      }
+    }
+
+    if (state.step === 'waiting_film_bc_hours') {
+      const hours = parseFilmHoursInput(text);
+      if (hours.length === 0) {
+        return await bot.sendMessage(chatId, '❌ Format jam tidak valid. Masukkan angka jam <code>0-23</code> dipisahkan koma (contoh: <code>8, 19</code> atau <code>9, 14, 21</code>).', { parse_mode: 'HTML' });
+      }
+      await deleteAdminState(chatId);
+      const curCfg = await getFilmBroadcastConfig(pool);
+      await saveFilmBroadcastConfig(pool, { enabled: curCfg.enabled, hours });
+      await bot.sendMessage(chatId, `✅ Jadwal broadcast film diperbarui menjadi <b>${hours.length}x sehari</b> (${hours.map(h => `${String(h).padStart(2, '0')}:00 WIB`).join(', ')}).`, { parse_mode: 'HTML' });
+      return await sendFilmBroadcastMenu(chatId);
+    }
   }
 
   // Cek cooldown anti-spam (Rate Limiter) - Hanya untuk pesan ketikan langsung dari user
@@ -533,13 +844,15 @@ async function handleMessage(msg) {
   const senderUname = senderFrom.username ? ` (@${senderFrom.username})` : '';
   const senderName = `${senderFirstName}${senderLastName}${senderUname}`;
 
-  try {
-    await pool.execute(
-      'INSERT INTO users (chat_id, user_name) VALUES (?, ?) ON DUPLICATE KEY UPDATE user_name = VALUES(user_name)',
-      [chatId, senderName]
-    );
-  } catch (err) {
-    console.error('Gagal menyimpan data user:', err.message);
+  if (!msg._is_simulated) {
+    try {
+      await pool.execute(
+        'INSERT INTO users (chat_id, user_name, is_active) VALUES (?, ?, 1) ON DUPLICATE KEY UPDATE user_name = VALUES(user_name), is_active = 1',
+        [chatId, senderName]
+      );
+    } catch (err) {
+      console.error('Gagal menyimpan data user:', err.message);
+    }
   }
 
   // Fungsi bantuan pintar untuk mengedit (replace) atau mengirim pesan baru
@@ -747,50 +1060,49 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (text === '/film' || text === '/rekomendasi' || text.startsWith('/film ') || text.startsWith('/rekomendasi ')) {
+    try {
+      const rec = await getRecommendedNetflixTitles(pool, 5);
+      if (rec.items && rec.items.length > 0) {
+        const msgHtml = buildDirectTmdbRecommendationMessage(rec.items);
+        return await sendOrEdit(chatId, msgHtml, {
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🛒 Order Netflix Sekarang', callback_data: 'menu_order' }],
+              [{ text: '🔙 Kembali ke Menu Utama', callback_data: 'menu_main' }]
+            ]
+          }
+        });
+      }
+      const note = rec.source === 'missing_tmdb_key'
+        ? '⚠️ <b>Rekomendasi Film belum aktif:</b> <code>TMDB_API_KEY</code> belum diset di Environment Variables server.'
+        : '⚠️ Gagal mengambil daftar film terbaru dari TMDB saat ini. Silakan coba lagi beberapa saat.';
+      return await sendOrEdit(chatId, note, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '🔙 Kembali', callback_data: 'menu_main' }]] }
+      });
+    } catch (err) {
+      return await sendOrEdit(chatId, `❌ Gagal memuat rekomendasi film: ${err.message}`, backMenuOpts);
+    }
+  }
+
   if (text === '🛒 Order Netflix' || text.startsWith('/order')) {
     try {
-      // Menggagalkan pesanan pending yang sudah lewat 5 menit agar pembeli tidak stuck
-      await pool.execute('UPDATE orders SET status = "failed" WHERE chat_id = ? AND status = "pending" AND created_at < (NOW() - INTERVAL 5 MINUTE)', [chatId]);
+      // Menggagalkan pesanan pending yang sudah lewat 15 menit agar pembeli tidak stuck
+      await pool.execute('UPDATE orders SET status = "failed" WHERE chat_id = ? AND status = "pending" AND created_at < (NOW() - INTERVAL 15 MINUTE)', [chatId]);
 
       const [pending] = await pool.execute('SELECT id FROM orders WHERE chat_id = ? AND status = "pending"', [chatId]);
       if (pending.length > 0) {
         return await sendOrEdit(chatId, '⏳ *Transaksi Pending!*\n\nAnda masih memiliki transaksi yang tertunda. Selesaikan pembayaran atau tunggu hingga pesanan batal otomatis.', backMenuOpts);
       }
 
-      const [stocks] = await pool.execute('SELECT id FROM stocks WHERE status = "available"');
-      if (stocks.length === 0) {
+      const conf = await buildOrderConfirmation(chatId, 1);
+      if (conf.outOfStock) {
         return await sendOrEdit(chatId, '⚠️ *Stok Habis!*\n\nMaaf, stok Netflix saat ini sedang kosong. Silakan cek kembali beberapa saat lagi.', backMenuOpts);
       }
 
-      const [settings] = await pool.execute('SELECT value FROM settings WHERE name = "price"');
-      const price = Number(settings[0]?.value) || 30000;
-
-      // Cek saldo user saat ini
-      const [uRows] = await pool.execute('SELECT balance FROM users WHERE chat_id = ?', [chatId]);
-      const currentBalance = uRows[0]?.balance || 0;
-
-      const inlineButtons = [];
-      if (currentBalance >= price) {
-        inlineButtons.push([{ text: `💳 Bayar Pakai Saldo (Rp ${price.toLocaleString('id-ID')})`, callback_data: `pay_balance_${price}` }]);
-      }
-      inlineButtons.push([{ text: `📱 Bayar Pakai QRIS (Rp ${price.toLocaleString('id-ID')})`, callback_data: `confirm_order_${price}` }]);
-      inlineButtons.push([{ text: `❌ Batal`, callback_data: `cancel_order` }]);
-
-      const opts = {
-        reply_markup: {
-          inline_keyboard: inlineButtons
-        },
-        parse_mode: 'Markdown'
-      };
-
-      let balanceText = `💰 *Saldo Anda:* \`Rp ${currentBalance.toLocaleString('id-ID')}\`\n`;
-      if (currentBalance >= price) {
-        balanceText += `✅ *Saldo mencukupi!* Anda dapat membayar langsung dengan saldo tanpa perlu transfer.\n`;
-      } else {
-        balanceText += `ℹ️ _Saldo tidak cukup untuk bayar langsung. Anda dapat membayar via QRIS atau isi saldo lewat admin._\n`;
-      }
-
-      await sendOrEdit(chatId, `📦 *Konfirmasi Pesanan Netflix*\n\n💵 *Harga:* \`Rp ${price.toLocaleString('id-ID')}\`\n${balanceText}━━━━━━━━━━━━━━━\nPilih metode pembayaran di bawah:`, opts);
+      await sendOrEdit(chatId, conf.text, conf.opts);
     } catch (error) {
       console.error('Order Netflix Error:', error);
       await sendOrEdit(chatId, '❌ Terjadi kesalahan saat memproses order.', backMenuOpts);
@@ -888,8 +1200,9 @@ async function handleCallbackQuery(query) {
     const chatId = query.message.chat.id;
     const data = query.data;
 
-    // Cek cooldown anti-spam (Rate Limiter) untuk klik tombol
-    if (!checkCooldown(chatId)) {
+    // Cek cooldown anti-spam (Rate Limiter) untuk klik tombol (kecuali tombol +/- qty)
+    const isQtyButton = data === 'noop' || (typeof data === 'string' && data.startsWith('order_qty_'));
+    if (!isQtyButton && !checkCooldown(chatId)) {
       await bot.answerCallbackQuery(query.id, { text: '⏳ Tolong jangan spam! Harap tunggu sebentar.', show_alert: true }).catch(() => {});
       return;
     }
@@ -953,6 +1266,62 @@ async function handleCallbackQuery(query) {
     );
   }
 
+  if (isAdmin && data === 'admin_ubah_harga') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    const [priceRows] = await pool.execute('SELECT value FROM settings WHERE name = "price"');
+    const currentPrice = Number(priceRows[0]?.value) || 30000;
+    await setAdminState(chatId, { step: 'waiting_new_price' });
+    return await bot.sendMessage(
+      chatId,
+      `💵 *Ubah Harga Netflix*\n\nHarga saat ini: \`Rp ${currentPrice.toLocaleString('id-ID')}\`\n\nMasukkan *harga baru* per akun (angka saja, contoh: \`3500\`):`,
+      {
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Batal', callback_data: 'admin_panel_back' }]] }
+      }
+    );
+  }
+
+  if (isAdmin && data === 'admin_broadcast') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    await setAdminState(chatId, { step: 'waiting_broadcast_msg' });
+    return await bot.sendMessage(chatId,
+      `📢 *Broadcast Telegram*\n\nKetik dan kirim pesan yang ingin Anda broadcast ke semua user aktif *(mendukung Markdown *tebal*)*:`,
+      {
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Batal', callback_data: 'admin_panel_back' }]] }
+      }
+    );
+  }
+
+  if (isAdmin && data === 'admin_broadcast_confirm') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    const state = await getAdminState(chatId);
+    if (!state || state.step !== 'confirm_broadcast' || !state.message) {
+      return await bot.sendMessage(chatId, '❌ Sesi broadcast tidak ditemukan atau sudah kedaluwarsa. Ketik /admin untuk mengulang.');
+    }
+    await deleteAdminState(chatId);
+
+    const waitMsg = await bot.sendMessage(chatId, '⏳ *Sedang mengirim broadcast ke seluruh user aktif...*', { parse_mode: 'Markdown' });
+    try {
+      const { sentCount, totalUsers } = await executeManualBroadcast(state.message);
+      await bot.editMessageText(
+        `📢 *Broadcast Selesai!*\n\n✅ Terkirim ke *${sentCount}* dari *${totalUsers}* pengguna aktif.`,
+        {
+          chat_id: chatId,
+          message_id: waitMsg.message_id,
+          parse_mode: 'Markdown',
+          reply_markup: { inline_keyboard: [[{ text: '🔙 Kembali ke Panel Admin', callback_data: 'admin_panel_back' }]] }
+        }
+      ).catch(() => {});
+    } catch (err) {
+      await bot.editMessageText(`❌ Gagal mengirim broadcast: ${err.message}`, {
+        chat_id: chatId,
+        message_id: waitMsg.message_id
+      }).catch(() => {});
+    }
+    return;
+  }
+
   if (isAdmin && data === 'admin_list_users') {
     await bot.answerCallbackQuery(query.id).catch(() => {});
     try {
@@ -979,8 +1348,94 @@ async function handleCallbackQuery(query) {
     }
   }
 
+  if (isAdmin && data === 'admin_film_bc_menu') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    await deleteAdminState(chatId);
+    return await sendFilmBroadcastMenu(chatId, query.message.message_id);
+  }
+
+  if (isAdmin && data === 'admin_film_bc_toggle') {
+    const cur = await getFilmBroadcastConfig(pool);
+    const updated = await saveFilmBroadcastConfig(pool, { enabled: !cur.enabled, hours: cur.hours });
+    await bot.answerCallbackQuery(query.id, { text: updated.enabled ? 'Auto Broadcast Diaktifkan!' : 'Auto Broadcast Dinonaktifkan!' }).catch(() => {});
+    return await sendFilmBroadcastMenu(chatId, query.message.message_id);
+  }
+
+  if (isAdmin && data.startsWith('admin_film_bc_preset_')) {
+    const presetMap = {
+      1: [8],
+      2: [8, 19],
+      3: [8, 13, 20],
+      4: [8, 12, 17, 21]
+    };
+    const count = parseInt(data.replace('admin_film_bc_preset_', ''), 10) || 1;
+    const cur = await getFilmBroadcastConfig(pool);
+    const hours = presetMap[count] || [8];
+    await saveFilmBroadcastConfig(pool, { enabled: cur.enabled, hours });
+    await bot.answerCallbackQuery(query.id, { text: `Jadwal diatur ke ${hours.length}x sehari!` }).catch(() => {});
+    return await sendFilmBroadcastMenu(chatId, query.message.message_id);
+  }
+
+  if (isAdmin && data === 'admin_film_bc_custom_hours') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    await setAdminState(chatId, { step: 'waiting_film_bc_hours' });
+    return await bot.sendMessage(
+      chatId,
+      `✏️ <b>Atur Jam Broadcast Film Manual (WIB)</b>\n\nKetik daftar jam (angka <code>0-23</code>) dipisahkan koma.\nContoh untuk 3x sehari: <code>8, 14, 20</code>\nContoh untuk 2x sehari: <code>9, 21</code>`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Batal', callback_data: 'admin_film_bc_menu' }]] }
+      }
+    );
+  }
+
+  if (isAdmin && data === 'admin_film_bc_send_now') {
+    await bot.answerCallbackQuery(query.id, { text: 'Mengirim broadcast film ke semua user aktif...' }).catch(() => {});
+    try {
+      const result = await runMorningBroadcast({ pool, bot, adminChatId, force: true });
+      if (result.status === 'skipped') {
+        return await bot.sendMessage(chatId, `⚠️ Broadcast dibatalkan: <code>${result.reason}</code>`, { parse_mode: 'HTML' });
+      }
+      return await bot.sendMessage(
+        chatId,
+        `🚀 <b>Broadcast Film Selesai Dikirim!</b>\n\n• <b>Mode:</b> <code>${result.mode}</code>\n• <b>Film:</b> ${result.featured_titles || '-'}\n• <b>Terkirim:</b> ${result.sent_count} / ${result.total_active_users} user`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '🔙 Kembali ke Pengaturan Film', callback_data: 'admin_film_bc_menu' }]] }
+        }
+      );
+    } catch (err) {
+      return await bot.sendMessage(chatId, `❌ Gagal mengirim broadcast film: ${err.message}`);
+    }
+  }
+
+  if (isAdmin && data === 'admin_test_morning_bc') {
+    await bot.answerCallbackQuery(query.id, { text: 'Mengambil rekomendasi film terbaru...' }).catch(() => {});
+    try {
+      const preview = await runMorningBroadcast({ pool, bot, adminChatId, previewOnly: true });
+      const infoDiag =
+        `📊 <b>HASIL TES REKOMENDASI FILM NETFLIX:</b>\n` +
+        `• Mode: <code>${preview.mode}</code>${preview.reason ? ` (${preview.reason})` : ''}\n` +
+        `• TMDB_API_KEY: ${process.env.TMDB_API_KEY ? '✅ Terpasang' : '❌ Belum diset'}\n` +
+        `• GEMINI_API_KEY: ${process.env.GEMINI_API_KEY ? '✅ Terpasang' : '❌ Belum diset'}\n` +
+        `• CRON_SECRET: ${process.env.CRON_SECRET ? '✅ Terpasang' : '❌ Belum diset'}\n\n` +
+        `👇 <b>Pratinjau Pesan Broadcast:</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n\n` +
+        `${preview.message_text}`;
+
+      return await bot.sendMessage(chatId, infoDiag, {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔙 Kembali ke Pengaturan Film', callback_data: 'admin_film_bc_menu' }]]
+        }
+      });
+    } catch (err) {
+      return await bot.sendMessage(chatId, `❌ Gagal tes rekomendasi film: ${err.message}`);
+    }
+  }
+
   // Menangani klik tombol menu (Inline Keyboard Utama)
-  if (['menu_order', 'menu_history', 'menu_login_browser', 'menu_login_tv', 'menu_help', 'menu_main', 'menu_check_stock', 'menu_balance'].includes(data)) {
+  if (['menu_order', 'menu_history', 'menu_login_browser', 'menu_login_tv', 'menu_help', 'menu_main', 'menu_check_stock', 'menu_balance', 'menu_recommendations'].includes(data)) {
     await bot.answerCallbackQuery(query.id).catch(() => { });
     let simulatedText = '';
     if (data === 'menu_order') simulatedText = '/order';
@@ -991,20 +1446,54 @@ async function handleCallbackQuery(query) {
     if (data === 'menu_help') simulatedText = '/help';
     if (data === 'menu_main') simulatedText = '/start';
     if (data === 'menu_check_stock') simulatedText = '/stok';
+    if (data === 'menu_recommendations') simulatedText = '/film';
 
     await handleMessage({ chat: { id: chatId }, text: simulatedText, _edit_message_id: query.message.message_id, _is_simulated: true, from: query.from });
     return;
   }
 
+  if (data === 'noop') {
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    return;
+  }
+
+  if (data.startsWith('order_qty_')) {
+    const requestedQty = Number(data.split('_')[2]) || 1;
+    await bot.answerCallbackQuery(query.id).catch(() => {});
+    try {
+      const conf = await buildOrderConfirmation(chatId, requestedQty);
+      if (conf.outOfStock) {
+        return await bot.editMessageText('⚠️ *Stok Habis!*\n\nMaaf, stok Netflix saat ini sedang kosong.', {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          parse_mode: 'Markdown',
+          reply_markup: { inline_keyboard: [[{ text: '🔙 Kembali', callback_data: 'menu_main' }]] }
+        }).catch(() => {});
+      }
+      await bot.editMessageText(conf.text, {
+        chat_id: chatId,
+        message_id: query.message.message_id,
+        ...conf.opts
+      }).catch(() => {});
+    } catch (e) {
+      console.error('Order Qty Error:', e);
+    }
+    return;
+  }
+
   if (data.startsWith('pay_balance_')) {
-    const price = Number(data.split('_')[2]);
+    const parts = data.split('_');
+    const qty = Math.max(1, Math.min(Number(parts[3]) || 1, 10));
     await bot.answerCallbackQuery(query.id).catch(() => {});
 
-    // Cek stok Netflix
+    // Cek stok Netflix dan hitung harga resmi dari DB
     const [stocks] = await pool.execute('SELECT COUNT(*) as count FROM stocks WHERE status = "available"');
-    if (stocks[0].count === 0) {
-      return await bot.sendMessage(chatId, '⚠️ *Stok Habis!*\n\nMaaf, stok Netflix saat ini sedang kosong. Saldo Anda tidak dipotong.', backMenuOpts);
+    if (stocks[0].count < qty) {
+      return await bot.sendMessage(chatId, `⚠️ *Stok Tidak Mencukupi!*\n\nStok tersedia saat ini: *${stocks[0].count} akun*. Saldo Anda tidak dipotong.`, backMenuOpts);
     }
+    const [priceRows] = await pool.execute('SELECT value FROM settings WHERE name = "price"');
+    const unitPrice = Number(priceRows[0]?.value) || 30000;
+    const price = unitPrice * qty;
 
     const connection = await pool.getConnection();
     let orderId = null;
@@ -1018,7 +1507,7 @@ async function handleCallbackQuery(query) {
       if (currentBalance < price) {
         await connection.rollback();
         connection.release();
-        return await bot.sendMessage(chatId, `❌ *Saldo Tidak Mencukupi!*\n\nSaldo Anda: *Rp ${currentBalance.toLocaleString('id-ID')}*\nHarga pesanan: *Rp ${price.toLocaleString('id-ID')}*\n\nSilakan isi saldo atau bayar via QRIS.`, backMenuOpts);
+        return await bot.sendMessage(chatId, `❌ *Saldo Tidak Mencukupi!*\n\nSaldo Anda: *Rp ${currentBalance.toLocaleString('id-ID')}*\nHarga pesanan (${qty} akun): *Rp ${price.toLocaleString('id-ID')}*\n\nSilakan isi saldo atau bayar via QRIS.`, backMenuOpts);
       }
 
       // Potong saldo user
@@ -1026,8 +1515,8 @@ async function handleCallbackQuery(query) {
 
       // Buat order baru dengan metode bayar balance
       const [result] = await connection.execute(
-        'INSERT INTO orders (chat_id, user_name, status, price, payment_method) VALUES (?, ?, "pending", ?, "balance")',
-        [chatId, buyerName, price]
+        'INSERT INTO orders (chat_id, user_name, status, price, payment_method, qty) VALUES (?, ?, "pending", ?, "balance", ?)',
+        [chatId, buyerName, price, qty]
       );
       orderId = result.insertId;
       realOrderId = String(orderId).padStart(5, '0');
@@ -1043,19 +1532,32 @@ async function handleCallbackQuery(query) {
 
     try { await bot.deleteMessage(chatId, query.message.message_id); } catch (e) {}
 
-    const waitMsg = await bot.sendMessage(chatId, '⏳ *Pembayaran Berhasil!*\nPembayaran via saldo sukses diproses. Sedang menyiapkan akun Netflix Anda...', { parse_mode: 'Markdown' });
+    const waitMsg = await bot.sendMessage(chatId, `⏳ *Pembayaran Berhasil!*\nPembayaran via saldo untuk *${qty} akun* sukses diproses. Sedang menyiapkan akun Netflix Anda...`, { parse_mode: 'Markdown' });
 
-    await processSuccessfulPayment(orderId, chatId, realOrderId, price, buyerName, 'balance');
+    await processSuccessfulPayment(orderId, chatId, realOrderId, price, buyerName, 'balance', qty);
 
     try { await bot.deleteMessage(chatId, waitMsg.message_id); } catch (e) {}
     return;
   }
 
   if (data.startsWith('confirm_order_')) {
-    const price = Number(data.split('_')[2]);
+    const parts = data.split('_');
+    const qty = Math.max(1, Math.min(Number(parts[3]) || 1, 10));
     let orderId = null;
     try {
-      const [result] = await pool.execute('INSERT INTO orders (chat_id, user_name, status, price, payment_method) VALUES (?, ?, "pending", ?, "qris")', [chatId, buyerName, price]);
+      const [stocks] = await pool.execute('SELECT COUNT(*) as count FROM stocks WHERE status = "available"');
+      if (stocks[0].count < qty) {
+        await bot.answerCallbackQuery(query.id).catch(() => {});
+        return await bot.sendMessage(chatId, `⚠️ *Stok Tidak Mencukupi!*\n\nStok tersedia saat ini: *${stocks[0].count} akun*. Silakan kurangi jumlah pesanan.`, backMenuOpts);
+      }
+      const [priceRows] = await pool.execute('SELECT value FROM settings WHERE name = "price"');
+      const unitPrice = Number(priceRows[0]?.value) || 30000;
+      const price = unitPrice * qty;
+
+      const [result] = await pool.execute(
+        'INSERT INTO orders (chat_id, user_name, status, price, payment_method, qty) VALUES (?, ?, "pending", ?, "qris", ?)',
+        [chatId, buyerName, price, qty]
+      );
       orderId = result.insertId;
       const realOrderId = String(orderId).padStart(5, '0');
       const invoiceId = `INV-${realOrderId}`;
@@ -1063,7 +1565,7 @@ async function handleCallbackQuery(query) {
       const txRes = await paymentGateway.createTransaction(
         price,
         invoiceId,
-        `Order Netflix #${realOrderId}`,
+        `Order Netflix #${realOrderId} (${qty} akun)`,
         buyerName
       );
       
@@ -1084,7 +1586,7 @@ async function handleCallbackQuery(query) {
       }
 
       const qrisMsg = await bot.sendPhoto(chatId, photoPayload, {
-        caption: `📸 *Scan QRIS untuk Pembayaran*\n\n💳 *Total Pembayaran:* \`Rp ${totalPrice.toLocaleString('id-ID')}\`\n\n⚠️ *PENTING:*\n1. Pastikan Anda mentransfer *PERSIS* sesuai nominal di atas (\`Rp ${totalPrice.toLocaleString('id-ID')}\`) termasuk kode unik agar terbaca otomatis oleh sistem.\n2. Selesaikan pembayaran dalam *5 menit* sebelum pesanan kedaluwarsa.`,
+        caption: `📸 *Scan QRIS untuk Pembayaran*\n\n📦 *Jumlah:* \`${qty} akun\`\n💳 *Total Pembayaran:* \`Rp ${totalPrice.toLocaleString('id-ID')}\`\n\n⚠️ *PENTING:*\n1. Pastikan Anda mentransfer *PERSIS* sesuai nominal di atas (\`Rp ${totalPrice.toLocaleString('id-ID')}\`) termasuk kode unik agar terbaca otomatis oleh sistem.\n2. Selesaikan pembayaran dalam *15 menit* sebelum pesanan kedaluwarsa.`,
         parse_mode: 'Markdown',
         reply_markup: {
           inline_keyboard: [
@@ -1202,17 +1704,18 @@ async function handleCallbackQuery(query) {
   if (data.startsWith('check_payment_')) {
     const parts = data.split('_');
     const orderId = Number(parts[2]);
-    const gatewayRef = parts[3];
+    const gatewayRef = parts.slice(3).join('_');
     await bot.answerCallbackQuery(query.id);
 
     try {
-      const [orderRows] = await pool.execute('SELECT status, price, user_name FROM orders WHERE id = ?', [orderId]);
+      const [orderRows] = await pool.execute('SELECT status, price, user_name, qty FROM orders WHERE id = ?', [orderId]);
       if (orderRows.length === 0) {
         return await bot.sendMessage(chatId, '❌ *Order tidak ditemukan.*', { parse_mode: 'Markdown' });
       }
 
       const orderStatus = orderRows[0].status;
       const price = orderRows[0].price;
+      const orderQty = Number(orderRows[0].qty) || 1;
       const orderBuyerName = orderRows[0].user_name || buyerName;
       const realOrderId = String(orderId).padStart(5, '0');
 
@@ -1248,7 +1751,7 @@ async function handleCallbackQuery(query) {
           console.error('Gagal menghapus pesan QRIS:', delErr.message);
         }
 
-        await processSuccessfulPayment(orderId, chatId, realOrderId, price, orderBuyerName);
+        await processSuccessfulPayment(orderId, chatId, realOrderId, price, orderBuyerName, 'qris', orderQty);
       } else {
         await bot.sendMessage(chatId, '❌ *Pembayaran belum terdeteksi.* Silakan bayar terlebih dahulu melalui QRIS di atas sebelum mengecek.', { parse_mode: 'Markdown' });
       }
@@ -1681,9 +2184,11 @@ async function sendHistoryPage(chatId, page, editMsgId = null) {
       }
     }
 
+    const safeLimit = parseInt(limit, 10) || 5;
+    const safeOffset = Math.max(0, parseInt(offset, 10) || 0);
     const [rows] = await pool.execute(
-      'SELECT id, price, created_at FROM orders WHERE chat_id = ? AND status = "success" ORDER BY created_at DESC LIMIT ? OFFSET ?',
-      [chatId, limit, offset]
+      `SELECT id, price, created_at FROM orders WHERE chat_id = ? AND status = "success" ORDER BY created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+      [chatId]
     );
 
     let response = `📜 *Riwayat Order Anda (Halaman ${page + 1})*\n━━━━━━━━━━━━━━━\n\n`;
@@ -1759,10 +2264,14 @@ function createApp() {
     return next();
   });
 
-  // Pastikan database & pool sudah siap sebelum route dijalankan
+  // Pastikan pool database siap secara instan (hindari 15 query DDL setiap cold start di Vercel)
   app.use(async (req, res, next) => {
     try {
-      await initDatabase();
+      if (isVercel) {
+        getPool();
+      } else {
+        await initDatabase();
+      }
       next();
     } catch (err) {
       console.error('Database Init Middleware Error:', err);
@@ -1870,15 +2379,43 @@ function createApp() {
         });
 
         function copyToClipboard(text, btn) {
-          navigator.clipboard.writeText(text).then(() => {
+          const onSuccess = () => {
             const originalText = btn.innerText;
             btn.innerText = 'Copied!';
             btn.style.background = '#22c55e';
-            setTimeout(() => { 
+            setTimeout(() => {
               btn.innerText = originalText;
               btn.style.background = '';
             }, 2000);
-          });
+          };
+
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
+              fallbackCopy(text, onSuccess);
+            });
+          } else {
+            fallbackCopy(text, onSuccess);
+          }
+        }
+
+        function fallbackCopy(text, onSuccess) {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          try {
+            document.execCommand('copy');
+            onSuccess();
+          } catch (e) {}
+          document.body.removeChild(ta);
+        }
+
+        function copyFromAttr(btn) {
+          const text = decodeURIComponent(btn.getAttribute('data-cookie') || '');
+          copyToClipboard(text, btn);
         }
       </script>
     </head>
@@ -1946,7 +2483,7 @@ function createApp() {
                     <td><small>${row.cookie.substring(0, 50)}...</small></td>
                     <td><span class="badge ${row.status === 'available' ? 'badge-success' : ''}">${row.status}</span></td>
                     <td>
-                      <button class="btn btn-copy" onclick="copyToClipboard(\`${row.cookie.replace(/`/g, '\\`').replace(/\$/g, '\\$')}\`, this)">Copy</button>
+                      <button type="button" class="btn btn-copy" data-cookie="${encodeURIComponent(row.cookie)}" onclick="copyFromAttr(this)">Copy</button>
                       <form action="/stocks/delete" method="POST" style="display:inline;">
                         <input type="hidden" name="id" value="${row.id}">
                         <button class="btn btn-del" type="submit">Delete</button>
@@ -1972,12 +2509,12 @@ function createApp() {
         await pool.execute('INSERT INTO stocks (cookie) VALUES (?)', [cookie]);
       }
     }
-    res.redirect('/stocks');
+    res.redirect(303, '/stocks');
   });
 
   app.post('/stocks/delete', async (req, res) => {
     await pool.execute('DELETE FROM stocks WHERE id = ?', [req.body.id]);
-    res.redirect('/stocks');
+    res.redirect(303, '/stocks');
   });
 
   app.get('/orders', async (req, res) => {
@@ -2022,7 +2559,7 @@ function createApp() {
     } catch (error) {
       console.error('Delete Order Error:', error);
     }
-    res.redirect('/orders');
+    res.redirect(303, '/orders');
   });
 
   app.get('/users', async (req, res) => {
@@ -2178,7 +2715,7 @@ function createApp() {
 
   app.post('/settings/update', async (req, res) => {
     await pool.execute('UPDATE settings SET value = ? WHERE name = ?', [req.body.value, req.body.name]);
-    res.redirect('/settings');
+    res.redirect(303, '/settings');
   });
 
   app.get('/broadcast', async (req, res) => {
@@ -2202,15 +2739,45 @@ function createApp() {
   app.post('/broadcast/send', async (req, res) => {
     const message = req.body.message;
     const runBroadcast = async () => {
+      const startTime = Date.now();
       try {
-        const [users] = await pool.execute('SELECT chat_id FROM users');
+        const [users] = await pool.execute('SELECT chat_id FROM users WHERE is_active = 1');
         let successCount = 0;
-        for (const user of users) {
-          await bot.sendMessage(user.chat_id, message, { parse_mode: 'Markdown' }).then(() => successCount++).catch(() => { });
-          await new Promise(resolve => setTimeout(resolve, 50));
+        const batchSize = 20;
+        const batchDelayMs = users.length > 400 ? 650 : 800;
+
+        for (let i = 0; i < users.length; i += batchSize) {
+          if (Date.now() - startTime > 52000) break;
+          const batch = users.slice(i, i + batchSize);
+          const results = await Promise.allSettled(
+            batch.map(u => bot.sendMessage(u.chat_id, message, { parse_mode: 'Markdown' }))
+          );
+
+          const blockedIds = [];
+          results.forEach((res, idx) => {
+            if (res.status === 'fulfilled') {
+              successCount++;
+            } else {
+              const desc = (res.reason?.response?.body?.description || res.reason?.message || '').toLowerCase();
+              const code = res.reason?.response?.statusCode || res.reason?.code;
+              if (code === 403 || desc.includes('forbidden') || desc.includes('blocked') || desc.includes('chat not found') || desc.includes('deactivated')) {
+                blockedIds.push(batch[idx].chat_id);
+              }
+            }
+          });
+
+          if (blockedIds.length > 0) {
+            const placeholders = blockedIds.map(() => '?').join(',');
+            await pool.execute(`UPDATE users SET is_active = 0 WHERE chat_id IN (${placeholders})`, blockedIds).catch(() => {});
+          }
+
+          if (i + batchSize < users.length) {
+            await new Promise(resolve => setTimeout(resolve, batchDelayMs));
+          }
         }
+
         if (adminChatId) {
-          await bot.sendMessage(adminChatId, `📢 *Broadcast Selesai!*\n\nPesan Anda berhasil dikirim ke ${successCount} dari ${users.length} pengguna.`, { parse_mode: 'Markdown' });
+          await bot.sendMessage(adminChatId, `📢 *Broadcast Selesai!*\n\nPesan Anda berhasil dikirim ke ${successCount} dari ${users.length} pengguna aktif.`, { parse_mode: 'Markdown' }).catch(() => {});
         }
       } catch (error) {
         console.error('Broadcast Background Error:', error);
@@ -2235,33 +2802,42 @@ function createApp() {
     return authHeader === `Bearer ${secret}` || req.query.secret === secret;
   }
 
+  async function runCheckCookiesTask() {
+    const [stocks] = await pool.execute('SELECT id, cookie FROM stocks WHERE status = "available"');
+    let invalidCount = 0;
+    const totalChecked = stocks.length;
+
+    for (const stock of stocks) {
+      try {
+        await NetflixCheckerFromCookies(stock.cookie);
+      } catch (err) {
+        if (err.message === 'Cookie netflix tidak valid') {
+          console.error(`Cron Cookie Invalid(ID: ${stock.id}): `, err.message);
+          await pool.execute('DELETE FROM stocks WHERE id = ?', [stock.id]);
+          invalidCount++;
+        }
+      }
+    }
+
+    return { total_checked: totalChecked, invalid_removed: invalidCount };
+  }
+
+  async function runCleanupOrdersTask() {
+    const [delRes] = await pool.execute('DELETE FROM orders WHERE status = "failed" AND created_at < (NOW() - INTERVAL 7 DAY)');
+    const [expRes] = await pool.execute('UPDATE orders SET status = "failed" WHERE status = "pending" AND created_at < (NOW() - INTERVAL 15 MINUTE)');
+    return {
+      deleted_failed: delRes.affectedRows || 0,
+      expired_pending: expRes.affectedRows || 0
+    };
+  }
+
   app.get('/cron/check-cookies', async (req, res) => {
     if (!isAuthorizedCron(req)) {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
     try {
-      const [stocks] = await pool.execute('SELECT id, cookie FROM stocks WHERE status = "available"');
-      let invalidCount = 0;
-      let totalChecked = stocks.length;
-
-      for (const stock of stocks) {
-        try {
-          await NetflixCheckerFromCookies(stock.cookie);
-        } catch (err) {
-          if (err.message === 'Cookie netflix tidak valid') {
-            console.error(`Cron Cookie Invalid(ID: ${stock.id}): `, err.message);
-            await pool.execute('DELETE FROM stocks WHERE id = ?', [stock.id]);
-            invalidCount++;
-          }
-        }
-      }
-
-      res.json({
-        success: true,
-        total_checked: totalChecked,
-        invalid_removed: invalidCount,
-        timestamp: new Date().toISOString()
-      });
+      const result = await runCheckCookiesTask();
+      res.json({ success: true, ...result, timestamp: new Date().toISOString() });
     } catch (error) {
       console.error('Cron Check-Cookies Error:', error);
       res.status(500).json({ success: false, error: error.message });
@@ -2273,19 +2849,56 @@ function createApp() {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
     try {
-      const [delRes] = await pool.execute('DELETE FROM orders WHERE status = "failed" AND created_at < (NOW() - INTERVAL 7 DAY)');
-      const [expRes] = await pool.execute('UPDATE orders SET status = "failed" WHERE status = "pending" AND created_at < (NOW() - INTERVAL 15 MINUTE)');
-      res.json({
-        success: true,
-        deleted_failed: delRes.affectedRows || 0,
-        expired_pending: expRes.affectedRows || 0,
-        timestamp: new Date().toISOString()
-      });
+      const result = await runCleanupOrdersTask();
+      res.json({ success: true, ...result, timestamp: new Date().toISOString() });
     } catch (error) {
       console.error('Cron Cleanup-Orders Error:', error);
       res.status(500).json({ success: false, error: error.message });
     }
   });
+
+  app.get('/cron/daily-maintenance', async (req, res) => {
+    if (!isAuthorizedCron(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    }
+    try {
+      const cookiesResult = await runCheckCookiesTask();
+      const ordersResult = await runCleanupOrdersTask();
+      res.json({
+        success: true,
+        ...cookiesResult,
+        ...ordersResult,
+        timestamp: new Date().toISOString()
+      });
+    } catch (error) {
+      console.error('Cron Daily-Maintenance Error:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  const morningBroadcastHandler = async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET ? process.env.CRON_SECRET.trim() : '';
+    const authHeader = req.headers.authorization || '';
+    const qSecret = req.query.secret || '';
+    if (!cronSecret) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: CRON_SECRET belum diset di Environment Variables Vercel' });
+    }
+    if (authHeader !== `Bearer ${cronSecret}` && qSecret !== cronSecret) {
+      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    }
+
+    try {
+      const forceRun = req.query.force === '1';
+      const result = await runMorningBroadcast({ pool, bot, adminChatId, force: forceRun });
+      return res.status(200).json(result);
+    } catch (error) {
+      console.error('Morning Broadcast Error:', error);
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  };
+
+  app.get('/api/cron/morning-broadcast', morningBroadcastHandler);
+  app.post('/api/cron/morning-broadcast', morningBroadcastHandler);
 
   // === Endpoint Webhook Telegram untuk Vercel ===
   const webhookHandler = async (req, res) => {
@@ -2322,6 +2935,7 @@ function createApp() {
   // === Endpoint Setup Webhook & Bot Commands (dilindungi Basic Auth Admin) ===
   app.get('/api/setup-webhook', async (req, res) => {
     try {
+      await initDatabase();
       const host = req.headers['x-forwarded-host'] || req.headers.host;
       const proto = req.headers['x-forwarded-proto'] || 'https';
       const webhookUrl = req.query.url || `${proto}://${host}/api/webhook`;
@@ -2365,7 +2979,7 @@ function createApp() {
 
       let orderRows = [];
       const [byRef] = await pool.execute(
-        'SELECT id, chat_id, status, price, user_name, qris_message_id FROM orders WHERE gateway_ref = ? LIMIT 1',
+        'SELECT id, chat_id, status, price, user_name, qris_message_id, qty, gateway_ref FROM orders WHERE gateway_ref = ? LIMIT 1',
         [String(gatewayRef)]
       );
       if (byRef.length > 0) {
@@ -2374,7 +2988,7 @@ function createApp() {
         const numericId = Number(String(gatewayRef).replace(/^INV-0*/, ''));
         if (!isNaN(numericId) && numericId > 0) {
           const [byId] = await pool.execute(
-            'SELECT id, chat_id, status, price, user_name, qris_message_id FROM orders WHERE id = ? LIMIT 1',
+            'SELECT id, chat_id, status, price, user_name, qris_message_id, qty, gateway_ref FROM orders WHERE id = ? LIMIT 1',
             [numericId]
           );
           orderRows = byId;
@@ -2390,6 +3004,22 @@ function createApp() {
         return res.status(200).json({ success: true, already_processed: true, status: order.status });
       }
 
+      // Verifikasi ulang status pembayaran langsung ke Payment Gateway untuk mencegah callback palsu
+      const verifyRef = order.gateway_ref || String(gatewayRef);
+      let verifiedPaid = false;
+      try {
+        const checkRes = await paymentGateway.getTransactionDetail(verifyRef);
+        const pgStatus = (checkRes?.data?.status || checkRes?.status || '').toString().toUpperCase();
+        verifiedPaid = pgStatus === 'SUCCESS' || pgStatus === 'PAID' || pgStatus === 'TRUE';
+      } catch (verifyErr) {
+        console.error(`[PaymentCallback] Gagal verifikasi ulang transaksi ${verifyRef}:`, verifyErr.message);
+        return res.status(502).json({ success: false, error: 'Payment verification failed' });
+      }
+
+      if (!verifiedPaid) {
+        return res.status(403).json({ success: false, error: 'Payment not confirmed by gateway' });
+      }
+
       if (order.qris_message_id) {
         try {
           await bot.deleteMessage(order.chat_id, order.qris_message_id);
@@ -2397,7 +3027,7 @@ function createApp() {
       }
 
       const realOrderId = String(order.id).padStart(5, '0');
-      await processSuccessfulPayment(order.id, order.chat_id, realOrderId, order.price, order.user_name || 'User');
+      await processSuccessfulPayment(order.id, order.chat_id, realOrderId, order.price, order.user_name || 'User', 'qris', Number(order.qty) || 1);
 
       return res.status(200).json({ success: true, order_id: order.id });
     } catch (error) {
